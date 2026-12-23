@@ -1,19 +1,22 @@
 # CryptoFace GPU submission
 
-This directory contains the GPU submission for the face-recognition benchmark.
-With the benchmark's own Python requirements installed, run the harness from
-the repository root:
+## Run the benchmark
 
-```bash
-uv run --no-project -- python harness/run_submission.py 0 --seed 42
-```
+Follow the [benchmark prerequisites](../README.md#prerequisites) to install
+the harness dependencies with uv and prepare the indexed dataset. Run the
+following commands from the repository root with the indicated GPUs visible.
 
-No submission-specific setup command, virtual-environment activation, scratch
-directory selection, or environment variables are required. The first submission
-stage automatically installs its private Python/build environment, downloads the
-checksum-pinned trained weights and source recipe, clones the pinned public
-Latti-AI/LattiSense revisions, and compiles the GPU runtime. Later stages and runs
-reuse the completed cache. Concurrent launches share a setup lock.
+| Workload | Pairs per run | H200 GPUs | Harness command |
+| --- | ---: | ---: | --- |
+| [Single](../measurements/single/results-1.json) | 1 | 2 | `uv run --no-project --python .venv/bin/python -- python harness/run_submission.py 0 --seed 42` |
+| [Small](../measurements/small/) | 128 | 4 | `uv run --no-project --python .venv/bin/python -- python harness/run_submission.py 1 --num_runs 3 --seed 42` |
+
+The first submission stage provisions a private build environment, downloads
+the trained weights and build recipe, checks their SHA-256 digests, and builds
+the GPU runtime. Internet access is required for initial setup. Concurrent
+launches share a setup lock. Subsequent stages reuse the cache.
+
+## Hardware and setup
 
 Setup discovers CUDA 12.9 through `CUDACXX`, `CUDA_HOME`, `CUDA_PATH`, `PATH`, and
 standard installation directories. If unavailable, it installs the matching
@@ -35,6 +38,8 @@ directory. `TMPDIR` is honored; `CRYPTOFACE_CACHE_DIR` is an optional override,
 not a prerequisite. Core dumps are disabled and native processes run from the
 cache. Benchmark inputs, outputs, and measurements retain the harness's paths.
 The first Stage 2 invocation includes setup time in the harness's stage timing.
+
+## Encrypted evaluation
 
 The [circuit manifest](circuit_manifest.json) describes the CKKS modulus
 sizes, input and output shapes, input level, bootstrap slots and rotations.
@@ -61,7 +66,27 @@ Each embedding worker uses four CUDA submission streams. The GPU scorer
 uses one. The client requires finite similarity scores with magnitude at
 most two and preserves their values without clipping.
 
-The build recipe and source revisions are pinned in `bootstrap.json`. See
-`latti/validation/SECURITY.md` for the CKKS parameters and security estimate.
-Single-pair runs check functionality; use the benchmark's small and medium
-workloads for dataset-level quality assessment.
+## Source and security
+
+The [build configuration](bootstrap.json) pins the weights and the source
+recipe, including the backend build scripts and patches. The builder uses
+the following base revisions.
+
+| Dependency | Revision |
+| --- | --- |
+| Latti-AI | [88b4bac](https://github.com/human-analysis/latti-ai/tree/88b4bac84b938f74e6936b19580181f97542e175) |
+| LattiSense | [809b358](https://github.com/human-analysis/lattisense/tree/809b35830550370b4570c9d45ae9e33c78a97156) |
+
+The CKKS configuration uses ring dimension 65,536, 32 Q limbs, 3 P limbs
+and a sparse ternary secret of Hamming weight 640. The
+[security analysis](latti/validation/SECURITY.md) documents the assumptions
+and the estimate of 128.32 bits of classical security.
+
+## Measurements
+
+Single reports one score and label. Small reports the mean of all three
+repetitions. For per-pair latency, divide the elapsed time for each Small
+repetition by 128 before averaging. The `Timing` section measures Stage 7
+wall time including worker setup and shutdown. The `Server Reported`
+section also gives the time spent on encrypted embedding and matching.
+These intervals overlap and should be reported separately.
