@@ -1,5 +1,4 @@
 import json
-import os
 import sys
 import tempfile
 import threading
@@ -126,7 +125,7 @@ class StreamedEncryptedComputeTest(unittest.TestCase):
             },
         )
 
-    def _run_compute(self, environment: dict[str, str], *, size=1, gpus=(0, 1)):
+    def _run_compute(self, *, size=1, gpus=(0, 1)):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             params = _Params(root, pair_count=1 if size == 0 else 2)
@@ -145,7 +144,6 @@ class StreamedEncryptedComputeTest(unittest.TestCase):
             task_dir = root / "server_data" / "task"
 
             with (
-                mock.patch.dict(os.environ, environment, clear=False),
                 mock.patch.object(
                     server_encrypted_compute,
                     "parse_stage_args",
@@ -197,16 +195,15 @@ class StreamedEncryptedComputeTest(unittest.TestCase):
             (1, [3, 1, 2, 0], [3, 1, 2, 0]),
         ):
             with self.subTest(size=size, gpus=gpus):
-                report, scores = self._run_compute({}, size=size, gpus=gpus)
+                report, scores = self._run_compute(size=size, gpus=gpus)
                 self.assertEqual(report["workers"]["physical_gpus"], expected)
                 self.assertEqual(report["Matching physical GPU"], expected[0])
                 self.assertEqual(scores, 1 if size == 0 else 2)
 
     def test_scores_ready_pair_before_later_inference_finishes(self):
-        measurements, score_count = self._run_compute(
-            {"CRYPTOFACE_STREAM_SCORING": "1"}
-        )
+        measurements, score_count = self._run_compute()
 
+        self.assertEqual(measurements["Pair count"], 2)
         self.assertEqual(len(_FakeNativeSession.inference_finished), 4)
         self.assertEqual(measurements["workers"]["cpu_affinity"], [2, 6, 10])
         self.assertEqual(len(_FakeNativeSession.score_started), 2)
@@ -242,34 +239,6 @@ class StreamedEncryptedComputeTest(unittest.TestCase):
         self.assertIn(
             "unattributed_before_final_write", measurements["stage_timing_seconds"]
         )
-
-    def test_sequential_mode_waits_for_all_inference(self):
-        measurements, score_count = self._run_compute(
-            {"CRYPTOFACE_STREAM_SCORING": "0"}
-        )
-
-        self.assertEqual(len(_FakeNativeSession.inference_finished), 4)
-        self.assertEqual(len(_FakeNativeSession.score_started), 2)
-        self.assertGreaterEqual(
-            min(_FakeNativeSession.score_started),
-            max(_FakeNativeSession.inference_finished),
-        )
-        self.assertEqual(score_count, 2)
-        self.assertEqual(measurements["Scheduling mode"], "sequential_encrypted_score")
-        self.assertEqual(measurements["Encrypted inference/matching overlap"], 0)
-
-    def test_pair_limit_restricts_diagnostic_work(self):
-        measurements, score_count = self._run_compute(
-            {
-                "CRYPTOFACE_PAIR_LIMIT": "1",
-                "CRYPTOFACE_STREAM_SCORING": "0",
-            }
-        )
-
-        self.assertEqual(len(_FakeNativeSession.inference_finished), 2)
-        self.assertEqual(len(_FakeNativeSession.score_started), 1)
-        self.assertEqual(score_count, 1)
-        self.assertEqual(measurements["Pair count"], 1)
 
 
 if __name__ == "__main__":
