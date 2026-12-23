@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage 3: validate and expose the precompiled, server-owned GPU model."""
+"""Stage 3: encode and persist the server-owned GPU model."""
 
 from __future__ import annotations
 
@@ -7,19 +7,70 @@ if __name__ == "__main__":
     from bootstrap import ensure_environment
     ensure_environment()
 
+import fcntl
 import json
 import shutil
+import subprocess
+import tempfile
 import time
+from pathlib import Path
 
+from circuit import validate_circuit
 from common import get_face_params, load_submission_config, mute_logs
+from packed_runtime import ensure_packed_runtime, packed_environment
 from gpu_runtime import (
     BUILD_MANIFEST,
     MODEL_DIR,
+    SUBMISSION_BUILD_DIR,
+    validate_input_level,
+    validate_public_context,
     atomic_write_json,
     directory_size,
     require_runtime,
     sha256_file,
+    validate_packed_files,
 )
+
+
+def prepare_model(task_dir: Path, cfg: dict, binary: Path) -> dict:
+    identity = {
+        "schema_version": 3,
+        "model_parameters_sha256": cfg["model_parameters_sha256"],
+        "mega_ag_sha256": cfg["mega_ag_sha256"],
+        "packer_sha256": sha256_file(binary),
+        "library_sha256": sha256_file(binary.parent / "liblattisense.so"),
+    }
+    manifest = task_dir / "packed.json"
+    if manifest.is_file() and not manifest.is_symlink():
+        try:
+            cached = json.loads(manifest.read_text())
+            if all(cached.get(key) == value for key, value in identity.items()):
+                validate_packed_files(task_dir, cfg, cached["packed_sha256"])
+                return {**cached, "task_dir": str(task_dir.resolve())}
+        except (OSError, ValueError, KeyError):
+            pass
+
+    with tempfile.TemporaryDirectory(dir=task_dir.parent.parent, prefix="latti-pack-") as tmp:
+        candidate = Path(tmp) / "task"
+        server = candidate / "server"
+        shutil.copytree(MODEL_DIR / "server", server)
+        subprocess.run([str(binary), "pack", "--task-dir", str(candidate)],
+                       env=packed_environment(), check=True)
+        (server / "model_parameters.h5").unlink()
+        shutil.copytree(SUBMISSION_BUILD_DIR.resolve().parent / "matching-task", candidate / "matching-task")
+        packed = server / "packed.bin"
+        record = {
+            **identity,
+            "packed_sha256": sha256_file(packed),
+            "packed_model_size_bytes": packed.stat().st_size,
+            "server_files_size_bytes": directory_size(candidate),
+        }
+        atomic_write_json(candidate / "packed.json", record)
+        validate_packed_files(candidate, cfg, record["packed_sha256"])
+        if task_dir.exists():
+            task_dir.rename(Path(tmp) / "stale")
+        candidate.rename(task_dir)
+    return {**record, "task_dir": str(task_dir.resolve())}
 
 
 def main() -> None:
@@ -37,32 +88,19 @@ def main() -> None:
             f"Missing public evaluation context: {eval_context}; run stage 2 first"
         )
 
+    validate_public_context(eval_context)
+    validate_circuit(MODEL_DIR / "server", MODEL_DIR / "server/mega_ag.json", cfg)
     server_data_root = params.get_server_data_dir()
     server_data_root.mkdir(parents=True, exist_ok=True)
     task_dir = server_data_root / f"latti-{cfg['mega_ag_sha256'][:24]}"
-    server_dir = task_dir / "server"
-    cache_valid = (
-        (server_dir / "model_parameters.h5").is_file()
-        and (server_dir / "mega_ag.json").is_file()
-        and sha256_file(server_dir / "model_parameters.h5")
-        == cfg["model_parameters_sha256"]
-        and sha256_file(server_dir / "mega_ag.json") == cfg["mega_ag_sha256"]
-    )
-    if not cache_valid:
-        temporary = task_dir.with_name(task_dir.name + ".tmp")
-        shutil.rmtree(temporary, ignore_errors=True)
-        shutil.copytree(MODEL_DIR / "server", temporary / "server")
-        shutil.rmtree(task_dir, ignore_errors=True)
-        temporary.replace(task_dir)
-
-    packed_model_bytes = directory_size(server_dir)
-    reference = {
-        "schema_version": 1,
-        "task_dir": str(task_dir.resolve()),
-        "packed_model_size_bytes": packed_model_bytes,
-        "model_parameters_sha256": sha256_file(server_dir / "model_parameters.h5"),
-        "mega_ag_sha256": sha256_file(server_dir / "mega_ag.json"),
-    }
+    binary = ensure_packed_runtime()
+    with (server_data_root.parent / "latti-pack.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        # Never delete unrelated data or silently charge it to this workload.
+        if any(path != task_dir for path in server_data_root.iterdir()):
+            raise ValueError("Unrelated artifacts in io/server_data; use a clean benchmark directory")
+        reference = prepare_model(task_dir, cfg, binary)
+        validate_input_level(eval_context.parent, task_dir / "server", cfg)
     atomic_write_json(params.iodir() / "server_model.json", reference)
     build_manifest = json.loads(BUILD_MANIFEST.read_text())
     atomic_write_json(
@@ -73,6 +111,8 @@ def main() -> None:
             "latti_ai_commit": cfg["latti_ai_commit"],
             "lattisense_commit": cfg["lattisense_commit"],
             "heongpu_commit": cfg["heongpu_commit"],
+            "packed_runtime_sha256": reference["library_sha256"],
+            "packed_native_binary_sha256": reference["packer_sha256"],
             "runtime_sha256": build_manifest["artifacts"]["lattisense_runtime"]["sha256"],
             "native_binary_sha256": build_manifest["artifacts"]["native_binary"]["sha256"],
             "security_classical_bits": cfg["security_classical_bits"],
@@ -84,7 +124,7 @@ def main() -> None:
         },
     )
     print(
-        f"[server_preprocess_model] Materialized packed model in io/server_data in "
+        f"[server_preprocess_model] Packed model ready in io/server_data in "
         f"{time.monotonic() - started:.1f}s",
         flush=True,
     )

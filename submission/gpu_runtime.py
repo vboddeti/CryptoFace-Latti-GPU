@@ -62,11 +62,38 @@ def atomic_write_json(path: Path, value: Any) -> None:
     temporary.replace(path)
 
 
-def require_runtime(cfg: dict) -> None:
+def input_level(task: Path, names: list[str]) -> int:
+    config = json.loads((task / "task_config.json").read_text())
+    inputs = config["task_input_param"]
+    if config["task_input_id"] != names or set(inputs) != set(names) or not names:
+        raise ValueError("Unexpected CryptoFace input branches")
+    levels = [inputs[name]["level"] for name in names]
+    if any(type(level) is not int or level < 0 or level != levels[0] for level in levels):
+        raise ValueError("Inconsistent CryptoFace input levels")
+    return levels[0]
+
+
+def validate_input_level(public_dir: Path, task: Path, cfg: dict) -> None:
+    expected = input_level(task, cfg["input_names"])
+    if (public_dir / "input_level.txt").read_text().strip() != str(expected):
+        raise ValueError("Client/server input-level mismatch")
+
+
+def validate_public_context(path: Path) -> None:
+    # Pinned LattiSense SerializeCkksBtpContextAdvanced header: parameter
+    # length, parameters, secret-present flag, then public-present flag.
+    with path.open("rb") as stream:
+        length = int.from_bytes(stream.read(4), "little")
+        stream.seek(4 + length)
+        if not length or stream.read(2) != b"\x00\x01":
+            raise ValueError("Expected a public CKKS context without a secret key")
+
+
+def require_runtime(cfg: dict, *, check_source: bool = True) -> None:
     required = {
         MODEL_DIR / "server" / "model_parameters.h5": cfg["model_parameters_sha256"],
         MODEL_DIR / "server" / "mega_ag.json": cfg["mega_ag_sha256"],
-    }
+    } if check_source else {}
     for path, expected in required.items():
         if not path.is_file():
             raise FileNotFoundError(f"Missing GPU submission artifact: {path}")
@@ -152,6 +179,13 @@ def runtime_environment(gpu: int | None = None) -> dict[str, str]:
     env.pop("LATTISENSE_GPU_ABI_CACHE_STATS", None)
     if gpu is not None:
         env["CUDA_VISIBLE_DEVICES"] = str(gpu)
+    return env
+
+
+def scorer_environment(gpu: int) -> dict[str, str]:
+    """Keep matching operations and the final host copy on one CUDA stream."""
+    env = runtime_environment(gpu)
+    env["LATTISENSE_GPU_SUBMISSION_THREADS"] = "1"
     return env
 
 
@@ -270,6 +304,35 @@ def directory_size(path: Path) -> int:
     return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
 
 
+# Pinned build recipe's deterministic encrypted matching task.
+MATCHING_DIGESTS = {
+    "mega_ag.json": "b37db35171bb5b6d67772d24461f27b8395e55b4d04ad945ed75c4656f22e8d9",
+    "task_signature.json": "ade44af3cea784f633356702bfedd419677aef0dca110569729b41e3922a4b79",
+}
+
+
+def validate_packed_files(task_dir: Path, cfg: dict, packed_sha256: str) -> None:
+    if task_dir.is_symlink() or {p.name for p in task_dir.iterdir()} != {"packed.json", "server", "matching-task"}:
+        raise ValueError("Unexpected packed task contents")
+    matching = task_dir / "matching-task"
+    if matching.is_symlink() or {p.name for p in matching.iterdir()} != set(MATCHING_DIGESTS):
+        raise ValueError("Unexpected matching task contents")
+    for name, digest in MATCHING_DIGESTS.items():
+        path = matching / name
+        if path.is_symlink() or not path.is_file() or sha256_file(path) != digest:
+            raise ValueError(f"Invalid matching artifact: {path}")
+    server = task_dir / "server"
+    expected = {"packed.bin": packed_sha256, "mega_ag.json": cfg["mega_ag_sha256"]}
+    for name in ("task_config.json", "task_signature.json", "nn_layers_ct_0.json", "ckks_parameter.json"):
+        expected[name] = sha256_file(ASSET_DIR / "model/server" / name)
+    if server.is_symlink() or {path.name for path in server.iterdir()} != set(expected):
+        raise ValueError("Unexpected packed model contents")
+    for name, digest in expected.items():
+        path = server / name
+        if path.is_symlink() or not path.is_file() or sha256_file(path) != digest:
+            raise ValueError(f"Server-owned packed model failed validation: {path}")
+
+
 def server_task_dir(params, cfg: dict) -> Path:
     """Validate and return the stage-3 server-owned task directory."""
     reference_path = params.iodir() / "server_model.json"
@@ -282,13 +345,11 @@ def server_task_dir(params, cfg: dict) -> Path:
     server_data_root = params.get_server_data_dir().resolve()
     if task_dir != server_data_root and server_data_root not in task_dir.parents:
         raise ValueError(f"Server task directory escapes io/server_data: {task_dir}")
-    expected = {
-        task_dir / "server" / "model_parameters.h5": cfg["model_parameters_sha256"],
-        task_dir / "server" / "mega_ag.json": cfg["mega_ag_sha256"],
-    }
-    for path, digest in expected.items():
-        if not path.is_file() or sha256_file(path) != digest:
-            raise ValueError(f"Server-owned packed model failed validation: {path}")
+    if reference.get("schema_version") != 3:
+        raise ValueError("Packed model requires Stage 3 preprocessing")
+    if reference["model_parameters_sha256"] != cfg["model_parameters_sha256"]:
+        raise ValueError("Packed model source mismatch")
+    validate_packed_files(task_dir, cfg, reference["packed_sha256"])
     return task_dir
 
 
@@ -463,6 +524,10 @@ class NativeSession:
         self.close()
 
 
+def encryption_command(binary: Path, public_context: Path) -> list[str]:
+    return [str(binary), "client", "--task-dir", str(MODEL_DIR), "--eval-context", str(public_context)]
+
+
 def client_command(secret_context: Path) -> list[str]:
     return [
         str(NATIVE_BINARY), "client",
@@ -471,9 +536,9 @@ def client_command(secret_context: Path) -> list[str]:
     ]
 
 
-def server_command(eval_context: Path, task_dir: Path) -> list[str]:
+def server_command(eval_context: Path, task_dir: Path, binary: Path) -> list[str]:
     return [
-        str(NATIVE_BINARY), "server",
+        str(binary), "server",
         "--task-dir", str(task_dir),
         "--eval-context", str(eval_context),
         "--gpu", "--gpu-device", "0",
@@ -486,7 +551,7 @@ def scorer_command(eval_context: Path, task_dir: Path) -> list[str]:
         "--task-dir", str(task_dir),
         "--eval-context", str(eval_context),
         "--gpu", "--gpu-device", "0",
-        "--matching-task", str(SUBMISSION_BUILD_DIR.resolve().parent / "matching-task"),
+        "--matching-task", str(task_dir / "matching-task"),
     ]
     if os.environ.get("CRYPTOFACE_VERIFY_GPU_MATCHING") == "1":
         command.append("--verify-gpu-matching")

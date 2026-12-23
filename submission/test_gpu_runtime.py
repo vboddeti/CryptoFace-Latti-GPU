@@ -108,6 +108,13 @@ class GpuDiscoveryTest(unittest.TestCase):
 
 
 class RuntimeEnvironmentTest(unittest.TestCase):
+    @mock.patch.dict("os.environ", {"LATTISENSE_GPU_SUBMISSION_THREADS": "4"})
+    def test_only_scorer_uses_one_stream(self):
+        scorer = gpu_runtime.scorer_environment(2)
+        self.assertEqual(scorer["CUDA_VISIBLE_DEVICES"], "2")
+        self.assertEqual(scorer["LATTISENSE_GPU_SUBMISSION_THREADS"], "1")
+        self.assertEqual(gpu_runtime.runtime_environment(2)["LATTISENSE_GPU_SUBMISSION_THREADS"], "4")
+
     @mock.patch.dict("os.environ", {}, clear=True)
     def test_disables_event_cache_by_default(self):
         environment = gpu_runtime.runtime_environment(2)
@@ -138,12 +145,25 @@ class ServerModelReferenceTest(unittest.TestCase):
             server_dir = task_dir / "server"
             iodir.mkdir()
             server_dir.mkdir(parents=True)
-            model = server_dir / "model_parameters.h5"
+            (task_dir / "packed.json").write_text("{}")
+            matching = task_dir / "matching-task"
+            matching.mkdir()
+            (matching / "graph").write_bytes(b"matcher")
+            self.enterContext(mock.patch.object(gpu_runtime, "MATCHING_DIGESTS",
+                                               {"graph": gpu_runtime.sha256_file(matching / "graph")}))
+            model = server_dir / "packed.bin"
             graph = server_dir / "mega_ag.json"
             model.write_bytes(b"model")
             graph.write_bytes(b"graph")
+            for name in ("task_config.json", "task_signature.json", "nn_layers_ct_0.json", "ckks_parameter.json"):
+                (server_dir / name).write_bytes((gpu_runtime.MODEL_DIR / "server" / name).read_bytes())
             (iodir / "server_model.json").write_text(
-                json.dumps({"task_dir": str(task_dir)})
+                json.dumps({
+                    "schema_version": 3,
+                    "task_dir": str(task_dir),
+                    "model_parameters_sha256": "source",
+                    "packed_sha256": gpu_runtime.sha256_file(model),
+                })
             )
 
             class Params:
@@ -154,10 +174,13 @@ class ServerModelReferenceTest(unittest.TestCase):
                     return root / "server_data"
 
             cfg = {
-                "model_parameters_sha256": gpu_runtime.sha256_file(model),
+                "model_parameters_sha256": "source",
                 "mega_ag_sha256": gpu_runtime.sha256_file(graph),
             }
             self.assertEqual(gpu_runtime.server_task_dir(Params(), cfg), task_dir)
+            model.write_bytes(b"corrupt")
+            with self.assertRaisesRegex(ValueError, "failed validation"):
+                gpu_runtime.server_task_dir(Params(), cfg)
 
 
 class ScorerCommandTest(unittest.TestCase):
@@ -166,7 +189,7 @@ class ScorerCommandTest(unittest.TestCase):
         self.assertEqual(command[1], "scorer")
         self.assertIn("--eval-context", command)
         self.assertIn("--gpu", command)
-        self.assertIn("--matching-task", command)
+        self.assertEqual(command[command.index("--matching-task") + 1], str(Path(command[command.index("--task-dir") + 1]) / "matching-task"))
         self.assertNotIn("--secret-context", command)
 
 

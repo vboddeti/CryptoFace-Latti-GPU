@@ -16,18 +16,22 @@ from common import pair_stem, parse_stage_args, release_file_cache
 from gpu_runtime import (
     NativeSession,
     atomic_write_json,
-    client_command,
+    MODEL_DIR,
+    encryption_command,
+    validate_input_level,
+    validate_public_context,
     require_runtime,
-    runtime_environment,
 )
+from packed_runtime import ensure_packed_runtime, packed_environment
 
 
 def main() -> None:
     _size, cfg, params = parse_stage_args(resolve_checkpoint=False)
     require_runtime(cfg)
-    secret_context = params.iodir() / "client_secret" / "secret_context.bin"
-    if not secret_context.is_file():
-        raise FileNotFoundError(f"Missing client secret context: {secret_context}")
+    public_dir = params.iodir() / "public_keys"
+    eval_context = public_dir / "eval_context.bin"
+    validate_public_context(eval_context)
+    validate_input_level(public_dir, MODEL_DIR / "client", cfg)
 
     patch_path = params.io_intermediate_dir() / "preprocessed_patches.h5"
     if not patch_path.is_file():
@@ -41,8 +45,8 @@ def main() -> None:
     started = time.monotonic()
 
     session = NativeSession(
-        client_command(secret_context),
-        env=runtime_environment(),
+        encryption_command(ensure_packed_runtime(), eval_context),
+        env=packed_environment(),
         log_path=log_path,
         ready_marker="[StageClient] Ready.",
     )

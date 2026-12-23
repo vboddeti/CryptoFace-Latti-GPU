@@ -126,17 +126,17 @@ class StreamedEncryptedComputeTest(unittest.TestCase):
             },
         )
 
-    def _run_compute(self, environment: dict[str, str]):
+    def _run_compute(self, environment: dict[str, str], *, size=1, gpus=(0, 1)):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            params = _Params(root, pair_count=2)
+            params = _Params(root, pair_count=1 if size == 0 else 2)
             eval_context = params.iodir() / "public_keys" / "eval_context.bin"
             eval_context.parent.mkdir(parents=True)
             eval_context.write_bytes(b"public-only-context")
 
             upload = params.iodir() / "ciphertexts_upload"
             upload.mkdir()
-            for pair_index in range(2):
+            for pair_index in range(params.get_batch_size()):
                 for image_index in range(2):
                     image_id = f"p{pair_index:012d}_i{image_index}"
                     (upload / f"{image_id}__input.ct").write_bytes(b"ciphertext")
@@ -149,9 +149,12 @@ class StreamedEncryptedComputeTest(unittest.TestCase):
                 mock.patch.object(
                     server_encrypted_compute,
                     "parse_stage_args",
-                    return_value=(0, cfg, params),
+                    return_value=(size, cfg, params),
                 ),
                 mock.patch.object(server_encrypted_compute, "require_runtime"),
+            mock.patch.object(server_encrypted_compute, "validate_circuit"),
+                mock.patch.object(server_encrypted_compute, "ensure_packed_runtime", return_value=Path("server")),
+                mock.patch.object(server_encrypted_compute, "packed_environment", return_value={}),
                 mock.patch.object(
                     server_encrypted_compute.os,
                     "sched_getaffinity",
@@ -169,10 +172,10 @@ class StreamedEncryptedComputeTest(unittest.TestCase):
                     return_value=task_dir,
                 ),
                 mock.patch.object(
-                    server_encrypted_compute, "gpu_ids", return_value=[0, 1]
+                    server_encrypted_compute, "gpu_ids", return_value=list(gpus)
                 ),
                 mock.patch.object(
-                    server_encrypted_compute, "runtime_environment", return_value={}
+                server_encrypted_compute, "scorer_environment", return_value={}
                 ),
                 mock.patch.object(
                     server_encrypted_compute,
@@ -186,6 +189,18 @@ class StreamedEncryptedComputeTest(unittest.TestCase):
             scores = sorted((params.iodir() / "ciphertexts_download").glob("*.ct"))
             report = json.loads((params.iodir() / "server_reported.json").read_text())
             return report["additional_measurements"], len(scores)
+
+    def test_single_caps_workers_without_changing_batched_gpu_selection(self):
+        for size, gpus, expected in (
+            (0, [3, 1, 2, 0], [3, 1]),
+            (0, [3], [3]),
+            (1, [3, 1, 2, 0], [3, 1, 2, 0]),
+        ):
+            with self.subTest(size=size, gpus=gpus):
+                report, scores = self._run_compute({}, size=size, gpus=gpus)
+                self.assertEqual(report["workers"]["physical_gpus"], expected)
+                self.assertEqual(report["Matching physical GPU"], expected[0])
+                self.assertEqual(scores, 1 if size == 0 else 2)
 
     def test_scores_ready_pair_before_later_inference_finishes(self):
         measurements, score_count = self._run_compute(

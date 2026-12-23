@@ -5,7 +5,7 @@ using the unchanged [FHE face-recognition harness](https://github.com/fhe-benchm
 
 ## Run through the benchmark
 
-Install the benchmark's requirements and run `python3 ./harness/run_submission.py 0`
+Install the benchmark dependencies and run the commands below
 from this repository's root.
 The first submission stage automatically provisions its dependencies, discovers
 or installs CUDA 12.9, downloads the pinned weights and backend sources, and
@@ -16,6 +16,15 @@ See [submission/readme.md](submission/readme.md) for the complete instructions.
 
 Automatic setup is included in the first Stage 2 timing. The harness itself is
 unchanged.
+
+Run Single once on two visible H200s and
+Small three times on four visible H200s. Start each workload in a fresh checkout
+with the indexed dataset available.
+
+```bash
+uv run --no-project -- python harness/run_submission.py 0 --seed 42
+uv run --no-project -- python harness/run_submission.py 1 --num_runs 3 --seed 42
+```
 
 ## Hardware and dependencies
 
@@ -37,12 +46,19 @@ patches and missing build sources from the immutable recipe in
 
 Both repositories are publicly readable for anonymous setup.
 
-The **already-packed** server weights are downloaded from the immutable URL in
+The server downloads the trained weights from the immutable URL in
 [submission/bootstrap.json](submission/bootstrap.json). The required SHA-256 is
 `dcc3bf9c4f5a5805666b5b46d244d50d0756636a8b0000765158e912b3eaec62`.
-Stage 3 validates and materializes these weights under `io/server_data/`, where
-the harness measures their size. Native compilation is automatic during the
-first Stage 2 invocation and is included in that invocation's measured time.
+Stage 3 encodes the weights and stores the packed CKKS plaintexts and graph
+under `io/server_data/` for the harness to measure. Stage 7 workers load those
+plaintexts directly. The first run builds the base runtime during Stage 2
+and the packed-model adapter during Stage 3.
+
+## Circuit and results
+
+The [circuit manifest](submission/circuit_manifest.json) describes the
+Latti-AI embedding circuit. The [measurement guide](docs/quality-and-latency-results.md)
+defines the timing and quality fields in the [results](measurements/README.md).
 
 ## Computation and security
 

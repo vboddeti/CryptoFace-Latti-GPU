@@ -72,7 +72,8 @@ class BootstrapTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             shared = root / 'shared'
-            shared.mkdir(mode=0o755)
+            shared.mkdir()
+            shared.chmod(0o755)  # Exercise the rejection even under umask 077.
             with self.assertRaisesRegex(RuntimeError, 'private directory'):
                 bootstrap.private_directory(shared)
             linked = root / 'linked'

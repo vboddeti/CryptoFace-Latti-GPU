@@ -15,14 +15,16 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from circuit import validate_circuit
 from common import pair_stem, parse_stage_args, release_file_cache
+from packed_runtime import ensure_packed_runtime, packed_environment
 from gpu_runtime import (
     NativeSession,
     atomic_write_json,
     gpu_ids,
     require_runtime,
-    runtime_environment,
     scorer_command,
+    scorer_environment,
     server_command,
     server_task_dir,
 )
@@ -128,8 +130,8 @@ def _parse_latti_request_timings(log_path: Path) -> dict[str, dict[str, float]]:
 
 def main() -> None:
     stage_started = time.monotonic()
-    _size, cfg, params = parse_stage_args(resolve_checkpoint=False)
-    require_runtime(cfg)
+    size, cfg, params = parse_stage_args(resolve_checkpoint=False)
+    require_runtime(cfg, check_source=False)
     runtime_validation_finished = time.monotonic()
     inherited_cpu_affinity = _current_cpu_affinity()
     pair_count = _pair_count(params.get_batch_size())
@@ -146,26 +148,25 @@ def main() -> None:
     eval_context = params.iodir() / "public_keys" / "eval_context.bin"
     if not eval_context.is_file():
         raise FileNotFoundError(f"Missing public evaluation context: {eval_context}")
-    if (params.iodir() / "client_secret").exists():
-        # The harness normally hides this directory from stage 7. Refuse to use it
-        # even when invoking the stage manually from a shared development tree.
-        print("[server_encrypted_compute] Client-secret directory is present but ignored", flush=True)
-
     task_dir = server_task_dir(params, cfg)
+    validate_circuit(task_dir / "server", task_dir / "server/mega_ag.json", cfg)
+    server_binary = ensure_packed_runtime()
     physical_gpus = gpu_ids(cfg)
+    if size == 0:
+        # Single has only two images. The scorer shares the first GPU.
+        physical_gpus = physical_gpus[:2]
     sessions = [
         NativeSession(
-            server_command(eval_context, task_dir),
-            env=runtime_environment(gpu),
+            server_command(eval_context, task_dir, server_binary),
+            env=packed_environment(gpu),
             log_path=log_dir / f"server_gpu_{gpu}.log",
             ready_marker="[StageServer] Ready.",
         )
         for gpu in physical_gpus
     ]
-    scorer_env = runtime_environment(physical_gpus[0])
     scorer = NativeSession(
         scorer_command(eval_context, task_dir),
-        env=scorer_env,
+        env=scorer_environment(physical_gpus[0]),
         log_path=log_dir / "server_scorer.log",
         ready_marker="[StageScorer] Ready.",
     )

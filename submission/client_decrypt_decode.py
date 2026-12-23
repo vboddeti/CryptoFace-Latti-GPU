@@ -16,6 +16,14 @@ from common import pair_stem, parse_stage_args
 from gpu_runtime import NativeSession, client_command, require_runtime, runtime_environment
 
 
+def checked_score(value: float, pair_index: int) -> float:
+    # Approximate normalization can overshoot the cosine range. Keep the raw score.
+    score = float(value)
+    if not math.isfinite(score) or abs(score) > 2:
+        raise RuntimeError(f"Invalid decrypted similarity for pair {pair_index}")
+    return score
+
+
 def main() -> None:
     _size, cfg, params = parse_stage_args(resolve_checkpoint=False)
     require_runtime(cfg)
@@ -54,9 +62,7 @@ def main() -> None:
                 values = response.get("output")
                 if not isinstance(values, list) or not values:
                     raise RuntimeError(f"Invalid decrypted output for pair {pair_index}")
-                score = float(values[0])
-                if not math.isfinite(score):
-                    raise RuntimeError("Non-finite decrypted score")
+                score = checked_score(values[0], pair_index)
                 if verify_matching:
                     reference_path = str(score_path) + ".cpu-reference.ct"
                     reference = session.request({"op": "decrypt", "id": f"reference_{pair_index}",

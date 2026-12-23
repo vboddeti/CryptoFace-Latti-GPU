@@ -1,0 +1,77 @@
+--- a/inference/inference_task/inference_process.cpp
++++ b/inference/inference_task/inference_process.cpp
+@@ -18,4 +18,5 @@
+ 
+ #include "inference_process.h"
++#include "packed_model.h"
+ #include "lattisense/cxx_sdk_v2/cxx_fhe_task.h"
+ #include <chrono>
+@@ -1089,6 +1090,8 @@
+     unique_ptr<FeatureEncrypted> result;
+ 
++    auto* packing = dynamic_cast<packed_model::Packing*>(fp);
++    if (inject_split_outputs) throw runtime_error("Packed model requires explicit split inputs");
+     vector<vector<CkksCiphertext>> ct_data(json_data["input_feature"].size());
+-    for (int i = 0; i < json_data["input_feature"].size(); i++) {
++    for (int i = 0; !packing && i < json_data["input_feature"].size(); i++) {
+         auto ki = json_data["input_feature"][i];
+         FeatureNode feature_input(json_features[ki.get<string>()]);
+@@ -1118,5 +1121,7 @@
+     unordered_set<string> added_split_outputs;
+ 
+-    for (const auto& layer : json_layers.items()) {
++    if (auto* loaded = dynamic_cast<packed_model::Loaded*>(fp)) {
++        cxx_args.insert(cxx_args.end(), loaded->arguments.begin(), loaded->arguments.end());
++    } else for (const auto& layer : json_layers.items()) {
+         const string& key = layer.key();
+ 
+@@ -1140,5 +1145,4 @@
+         FeatureNode feature_input_node(json_features[feature_input[0]]);
+         unique_ptr<FeatureEncrypted> result;
+-        auto& context = *ckks_contexts.at(feature_input_node.ckks_parameter_id);
+         if (layer_type == "conv2d") {
+             FeatureNode d_input_node(json_features[feature_input[0]]);
+@@ -1274,4 +1278,8 @@
+     }
+ 
++    if (packing) {
++        packed_model::save(*fp, cxx_args, packing->destination);
++        return;
++    }
+     string context_id;
+     int level;
+--- a/inference/interface/inference_server.cpp
++++ b/inference/interface/inference_server.cpp
+@@ -113,8 +113,10 @@
+ }
+ 
++#include "packed_model.h"
++
+ void InferenceServer::load_model() {
+     std::cout << "[Server] Loading model..." << std::endl;
+ 
+-    init_ = std::make_unique<InitInferenceProcess>(server_dir_.string() + "/", false);
++    init_ = std::make_unique<packed_model::Loaded>(server_dir_.string() + "/", false);
+     init_->init_parameters(needs_btp_);
+     init_->is_lazy = false;
+--- a/latti_stage_runtime.cpp
++++ b/latti_stage_runtime.cpp
+@@ -10,4 +10,5 @@
+ #include "interface/inference_client.h"
+ #include "interface/inference_server.h"
++#include "packed_model.h"
+ 
+ using namespace std;
+@@ -335,4 +336,12 @@
+     try {
+         const Arguments args = parse_arguments(argc, argv);
++        if (args.mode == "pack") {
++            packed_model::Packing model(args.task_dir + "/server/", false);
++            model.init_parameters(read_json(model.project_path / "task_config.json").at("use_btp").get<bool>());
++            model.load_model_prepare();
++            model.destination = model.project_path / "packed.bin";
++            InferenceProcess(&model, true).run_task();
++            return 0;
++        }
+         if (args.mode == "keygen") return run_keygen(args);
+         if (args.mode == "client") return run_client(args);

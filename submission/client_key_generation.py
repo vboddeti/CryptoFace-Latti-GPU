@@ -10,11 +10,13 @@ if __name__ == "__main__":
 import subprocess
 import time
 
+from circuit import validate_circuit
 from common import parse_stage_args
 from gpu_runtime import (
     MODEL_DIR,
     NATIVE_BINARY,
     atomic_write_json,
+    validate_public_context,
     require_runtime,
     runtime_environment,
     sha256_file,
@@ -24,6 +26,7 @@ from gpu_runtime import (
 def main() -> None:
     size, cfg, params = parse_stage_args(resolve_checkpoint=False)
     require_runtime(cfg)
+    level = validate_circuit(MODEL_DIR / "client", MODEL_DIR / "server/mega_ag.json", cfg)
     started = time.monotonic()
     params.iodir().mkdir(parents=True, exist_ok=True)
     params.iodir().parent.mkdir(parents=True, exist_ok=True)
@@ -47,6 +50,8 @@ def main() -> None:
     if not secret_context.is_file() or not eval_context.is_file():
         raise RuntimeError("Native key generation did not create both contexts")
 
+    validate_public_context(eval_context)
+    (public_dir / "input_level.txt").write_text(f"{level}\n")
     atomic_write_json(
         secret_dir / "manifest.json",
         {
