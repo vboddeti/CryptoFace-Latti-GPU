@@ -11,10 +11,25 @@ following commands from the repository root with the indicated GPUs visible.
 | [Single](../measurements/single/results-1.json) | 1 | 2 | `uv run --no-project --python .venv/bin/python -- python harness/run_submission.py 0 --seed 42` |
 | [Small](../measurements/small/) | 128 | 4 | `uv run --no-project --python .venv/bin/python -- python harness/run_submission.py 1 --num_runs 3 --seed 42` |
 
-The first submission stage provisions a private build environment, downloads
-the trained weights and build recipe, checks their SHA-256 digests, and builds
-the GPU runtime. Internet access is required for initial setup. Concurrent
-launches share a setup lock. Subsequent stages reuse the cache.
+The first submission stage provisions a private build environment, prepares
+the model and builds the GPU runtime. Internet access is required for initial
+setup. Concurrent launches share a setup lock. Subsequent stages reuse the cache.
+
+## Model checkpoint
+
+As in the reference submission, [common.py](common.py) first checks
+`submission/checkpoints/backbone-64x64.ckpt`. If absent, it downloads
+`backbone-64x64.ckpt` from [halmsu/cryptoface-v1](https://huggingface.co/halmsu/cryptoface-v1)
+using `hf_hub_download`. [config.yml](config.yml) specifies the local path,
+repository, filename and SHA-256 digest. The download uses the private setup
+cache by default and honors `HF_HOME`.
+
+[convert_checkpoint.py](convert_checkpoint.py) verifies the source through
+the checkpoint loader, folds batch normalization and HerPN coefficients into
+the four patch networks, and writes `model_parameters.h5` in the build cache.
+Setup isolates the HDF5 writer from the runtime and checks the converted file
+against `model_parameters_sha256` before building. Stage 3 packs these parameters
+for encrypted inference. The harness downloads the benchmark dataset separately.
 
 ## Hardware and setup
 
@@ -68,8 +83,8 @@ most two and preserves their values without clipping.
 
 ## Source and security
 
-The [build configuration](bootstrap.json) pins the weights and the source
-recipe, including the backend build scripts and patches. The builder uses
+The [build configuration](bootstrap.json) pins the source recipe,
+including the backend build scripts and patches. The builder uses
 the following base revisions.
 
 | Dependency | Revision |

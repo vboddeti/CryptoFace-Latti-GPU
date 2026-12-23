@@ -7,10 +7,6 @@
     "url": "https://api.anaconda.org/download/conda-forge/micromamba/2.3.2/linux-64/micromamba-2.3.2-0.tar.bz2",
     "sha256": "5512233cdd8564a671626081026dc861537a963baa06706baab08fac6f3bb9d2"
   },
-  "model": {
-    "url": "https://raw.githubusercontent.com/vboddeti/CryptoFace-Latti-GPU/74391d92fc215b08273ae3ff90e17babddbc6aae/model_parameters.h5",
-    "sha256": "dcc3bf9c4f5a5805666b5b46d244d50d0756636a8b0000765158e912b3eaec62"
-  },
   "toolchain_packages": [
     "python=3.11",
     "pip",
