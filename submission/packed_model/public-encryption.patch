@@ -1,0 +1,100 @@
+--- a/inference/interface/inference_client.h
++++ b/inference/interface/inference_client.h
+@@ -78,5 +78,5 @@
+ 
+-    /// Read configuration and restore a previously generated private context.
++    /// Restore the public encryption context supplied by Stage 6.
+-    void setup_from_secret_context(const Bytes& secret_context);
++    void setup_from_serialized_context(const Bytes& serialized_context);
+ 
+     /// Export a public-only evaluation context (serialized bytes).
+--- a/inference/interface/inference_client.cpp
++++ b/inference/interface/inference_client.cpp
+@@ -144,13 +144,13 @@
+ }
+ 
+-void InferenceClient::setup_from_secret_context(const Bytes& secret_context) {
++void InferenceClient::setup_from_serialized_context(const Bytes& serialized_context) {
+     read_configuration();
+     if (needs_btp_) {
+         btp_context_ = std::make_unique<CkksBtpContext>(
+-            CkksBtpContext::deserialize(secret_context));
++            CkksBtpContext::deserialize(serialized_context));
+         context_ptr_ = btp_context_.get();
+     } else {
+         ckks_context_ = std::make_unique<CkksContext>(
+-            CkksContext::deserialize_advanced(secret_context));
++            CkksContext::deserialize_advanced(serialized_context));
+         context_ptr_ = ckks_context_.get();
+     }
+@@ -244,33 +244,16 @@
+         std::cout << "[Client] Encrypting in-memory input '" << name << "' (dim=" << param.dim << ")..." << std::endl;
+ 
+-        if (param.dim == 0) {
+-            auto input_array = flat_values_to_array<1>(values, {(uint64_t)values.size()});
+-            Feature0DEncrypted input_ct(context_ptr_, param.level);
+-            uint32_t input_skip = n_slots_ / param.pack_num;
+-            input_ct.pack(input_array, false, scale, input_skip);
+-            result[name] = input_ct.serialize();
+-        } else if (param.dim == 1) {
+-            auto input_array = flat_values_to_array<2>(values, {(uint64_t)param.channel, (uint64_t)param.length});
+-            uint32_t skip = param.pack_num > 0 ? (uint32_t)(n_slots_ / (param.length * param.pack_num)) : 1;
+-            Feature1DEncrypted input_ct(context_ptr_, param.level, skip);
+-            input_ct.pack(input_array, false, scale);
+-            result[name] = input_ct.serialize();
+-        } else {
+-            auto input_array =
+-                flat_values_to_array<3>(values, {(uint64_t)param.channel, (uint64_t)param.height, (uint64_t)param.width});
+-            Feature2DEncrypted input_ct(context_ptr_, param.level, Duo{1, 1});
+-
+-            if (pack_style_ == "ordinary") {
+-                input_ct.pack_multiple_channel(input_array, false, scale);
+-            } else if (param.height * param.width > n_slots_) {
+-                Duo block_shape = {task_config_["block_shape"][0], task_config_["block_shape"][1]};
+-                Duo channel_packing_factor = {(uint32_t)(param.height / block_shape[0]),
+-                                              (uint32_t)(param.width / block_shape[1])};
+-                input_ct.pack_interleaved(input_array, block_shape, channel_packing_factor, false, scale);
+-            } else {
+-                input_ct.pack_multiplexed(input_array, false, scale);
+-            }
+-            result[name] = input_ct.serialize();
+-        }
++        if (param.dim != 2 || pack_style_ != "multiplexed" || param.height * param.width > n_slots_) {
++            throw std::runtime_error("Expected multiplexed 2D CryptoFace input");
++        }
++        auto input_array =
++            flat_values_to_array<3>(values, {(uint64_t)param.channel, (uint64_t)param.height, (uint64_t)param.width});
++        Feature2DEncrypted input_ct(context_ptr_, param.level, Duo{1, 1});
++        // The upstream pack_multiplexed helper uses symmetric encryption even
++        // for uncompressed outputs. Keep its encoding and use the public key.
++        for (const auto& pt : input_ct.encode_multiplexed(input_array, scale)) {
++            input_ct.data.push_back(context_ptr_->encrypt_asymmetric(pt));
++        }
++        result[name] = input_ct.serialize();
+         std::cout << "[Client] Done." << std::endl;
+     }
+--- a/latti_stage_runtime.cpp
++++ b/latti_stage_runtime.cpp
+@@ -114,7 +114,8 @@
+ 
+ int run_client(const Arguments& args) {
+-    if (args.secret_context.empty()) throw runtime_error("client requires --secret-context");
++    if (args.eval_context.empty() || !args.secret_context.empty())
++        throw runtime_error("Encryption requires only --eval-context");
+     InferenceClient client(args.task_dir + "/client");
+-    client.setup_from_secret_context(read_bytes(args.secret_context));
++    client.setup_from_serialized_context(read_bytes(args.eval_context));
+     cout << "[StageClient] Ready." << endl;
+     string line;
+@@ -147,11 +148,4 @@
+                 }
+                 response["encryption_seconds"] = elapsed_seconds(started);
+-            } else if (op == "decrypt") {
+-                map<string, Bytes> encrypted_outputs{
+-                    {"output", read_bytes(request.at("input").get<string>())}
+-                };
+-                const auto decrypted = client.decrypt(encrypted_outputs);
+-                response["output"] = decrypted.at("output").output;
+-                response["decryption_seconds"] = elapsed_seconds(started);
+             } else {
+                 throw runtime_error("unknown client operation: " + op);
