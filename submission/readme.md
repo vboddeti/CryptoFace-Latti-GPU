@@ -110,6 +110,7 @@ are relative to `io/<size>/` unless they start with `io/`.
 | 6 | [Client encryption](client_encode_encrypt_input.py) | Encode each branch input at the declared level and encrypt with the public key. Write ciphertexts to `ciphertexts_upload/`. |
 | 7 | [Server evaluation](server_encrypted_compute.py) | Compute encrypted embeddings and match each pair. Write encrypted scores to `ciphertexts_download/` and timing data to `server_reported.json`. |
 | 8 | [Client decryption](client_decrypt_decode.py) | Decrypt one score per pair and write `encrypted_model_predictions.txt` in dataset order. Reject nonfinite scores and magnitudes above two without clipping. |
+| 9 | [Client postprocessing](client_postprocess.py) | Stage 8 already writes the required score format, so this stage leaves the predictions unchanged. |
 
 ### Key separation and model storage
 

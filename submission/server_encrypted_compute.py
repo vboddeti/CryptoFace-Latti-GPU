@@ -44,18 +44,6 @@ def _env_enabled(name: str, default: bool) -> bool:
     return value.strip().lower() not in {"", "0", "false", "no", "off"}
 
 
-def _pair_count(default: int) -> int:
-    raw_limit = os.environ.get("CRYPTOFACE_PAIR_LIMIT")
-    if raw_limit is None:
-        return default
-    limit = int(raw_limit)
-    if limit <= 0 or limit > default:
-        raise ValueError(
-            f"CRYPTOFACE_PAIR_LIMIT must be between 1 and {default}, got {limit}"
-        )
-    return limit
-
-
 def _percentile(values: list[float], percentile: float) -> float:
     ordered = sorted(values)
     if len(ordered) == 1:
@@ -134,8 +122,7 @@ def main() -> None:
     require_runtime(cfg, check_source=False)
     runtime_validation_finished = time.monotonic()
     inherited_cpu_affinity = _current_cpu_affinity()
-    pair_count = _pair_count(params.get_batch_size())
-    stream_scoring = _env_enabled("CRYPTOFACE_STREAM_SCORING", True)
+    pair_count = params.get_batch_size()
     keep_stage_inputs = _env_enabled("CRYPTOFACE_KEEP_STAGE_INPUTS", False)
     input_names = cfg["input_names"]
     upload_dir = params.iodir() / "ciphertexts_upload"
@@ -266,7 +253,7 @@ def main() -> None:
                 completed += 1
                 pair_index = future_to_pair[future]
                 ready_embeddings[pair_index] += 1
-                if stream_scoring and ready_embeddings[pair_index] == 2:
+                if ready_embeddings[pair_index] == 2:
                     if matching_started is None:
                         matching_started = time.monotonic()
                     stem = pair_stem(pair_index)
@@ -290,26 +277,6 @@ def main() -> None:
                     flush=True,
                 )
             inference_finished = time.monotonic()
-
-            if not stream_scoring:
-                matching_started = time.monotonic()
-                for pair_index in range(pair_count):
-                    stem = pair_stem(pair_index)
-                    submitted_at = time.monotonic()
-                    match_futures.append(
-                        score_executor.submit(
-                            score_dispatch,
-                            {
-                                "op": "score",
-                                "id": stem,
-                                "left": str(work_dir / f"{stem}_i0_embedding.ct"),
-                                "right": str(work_dir / f"{stem}_i1_embedding.ct"),
-                                "output": str(download_dir / f"{stem}_score.ct"),
-                                "embedding_dim": int(cfg["embedding_dim"]),
-                            },
-                            submitted_at,
-                        )
-                    )
 
             if len(match_futures) != pair_count:
                 raise RuntimeError(
@@ -393,11 +360,7 @@ def main() -> None:
             "Encrypted embedding inference": inference_seconds,
             "Encrypted pair matching": matching_seconds,
             "Encrypted inference/matching overlap": overlap_seconds,
-            "Scheduling mode": (
-                "streamed_encrypted_score"
-                if stream_scoring
-                else "sequential_encrypted_score"
-            ),
+            "Scheduling mode": "streamed_encrypted_score",
             "Pair count": pair_count,
             "GPU key cache": os.environ.get("CRYPTOFACE_GPU_KEY_CACHE", "1"),
             "GPU event cache": os.environ.get("CRYPTOFACE_GPU_EVENT_CACHE", "1"),

@@ -23,10 +23,6 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 _PAIR_INDEX_WIDTH = 12
 
 
-def get_repo_root() -> Path:
-    return _REPO_ROOT
-
-
 def pair_stem(index: int) -> str:
     if index < 0:
         raise ValueError("Pair indices must be non-negative")
