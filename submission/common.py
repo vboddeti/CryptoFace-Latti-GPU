@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import logging
 import os
@@ -65,9 +66,25 @@ def suppress_third_party_output():
         os.close(devnull_fd)
 
 
-def load_submission_config() -> dict:
+def _resolve_checkpoint(cfg: dict) -> str:
+    """Use the reference submission's local override and Hugging Face fallback."""
+    path = _REPO_ROOT / cfg["ckpt_path"]
+    if not path.is_file():
+        from huggingface_hub import hf_hub_download
+
+        path = Path(hf_hub_download(repo_id=cfg["ckpt_hf_repo"], filename=cfg["ckpt_hf_file"]))
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != cfg["ckpt_sha256"]:
+            raise ValueError(f"CryptoFace checkpoint checksum mismatch: {path}")
+    return str(path)
+
+
+def load_submission_config(resolve_checkpoint: bool = False) -> dict:
     with (_REPO_ROOT / "submission" / "config.yml").open() as stream:
-        return yaml.safe_load(stream)["cryptoface"]
+        cfg = yaml.safe_load(stream)["cryptoface"]
+    if resolve_checkpoint:
+        cfg["ckpt_path"] = _resolve_checkpoint(cfg)
+    return cfg
 
 
 def get_face_params(size: int):
@@ -79,13 +96,12 @@ def get_face_params(size: int):
 
 
 def parse_stage_args(resolve_checkpoint: bool = False) -> tuple:
-    del resolve_checkpoint
     if len(sys.argv) < 2:
         print(f"Usage: {Path(sys.argv[0]).stem} <size>", flush=True)
         raise SystemExit(1)
     mute_logs()
     size = int(sys.argv[1])
-    return size, load_submission_config(), get_face_params(size)
+    return size, load_submission_config(resolve_checkpoint), get_face_params(size)
 
 
 def align_face(detector, img_chw_rgb: np.ndarray, output_size: int) -> np.ndarray | None:

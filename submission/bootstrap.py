@@ -45,7 +45,8 @@ def cache_directory() -> Path:
     parent = Path(selected) if selected else Path(tempfile.gettempdir()) / f'cryptoface-{os.getuid()}'
     parent = private_directory(parent)
     identity = hashlib.sha256()
-    for name in ('bootstrap.py', 'bootstrap.json', 'requirements.txt'):
+    for name in ('bootstrap.py', 'bootstrap.json', 'requirements.txt', 'common.py',
+                 'config.yml', 'convert_checkpoint.py'):
         identity.update((HERE / name).read_bytes())
     identity.update(platform.node().encode())
     return private_directory(parent / identity.hexdigest()[:20])
@@ -129,13 +130,14 @@ def cache_environment(cache: Path) -> dict[str, str]:
         env.pop(key, None)
     for key, leaf in {
         'TMPDIR': 'tmp', 'TMP': 'tmp', 'TEMP': 'tmp', 'XDG_CACHE_HOME': 'cache',
-        'PIP_CACHE_DIR': 'cache/pip', 'HF_HOME': 'cache/huggingface', 'TORCH_HOME': 'cache/torch',
+        'PIP_CACHE_DIR': 'cache/pip', 'UV_CACHE_DIR': 'cache/uv', 'TORCH_HOME': 'cache/torch',
         'CUDA_CACHE_PATH': 'cache/cuda', 'MPLCONFIGDIR': 'cache/matplotlib',
         'GOCACHE': 'cache/go', 'GOMODCACHE': 'cache/go-mod', 'MAMBA_ROOT_PREFIX': 'mamba',
     }.items():
         directory = cache / leaf
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         env[key] = str(directory)
+    env.setdefault('HF_HOME', str(cache / 'cache/huggingface'))
     env.update(PYTHONDONTWRITEBYTECODE='1', PIP_DISABLE_PIP_VERSION_CHECK='1', GIT_TERMINAL_PROMPT='0')
     return env
 
@@ -167,7 +169,8 @@ def toolchain_environment(prefix: Path, cuda: Path, env: dict[str, str]) -> dict
 
 def check_payload(recipe: Path) -> None:
     """The frozen recipe is valid only for these unchanged numerical sources."""
-    paths = [HERE / 'config.yml', *(HERE / 'native').rglob('*'), *(HERE / 'latti/model').rglob('*')]
+    # The converter compares numerical config with the recipe before building.
+    paths = [*(HERE / 'native').rglob('*'), *(HERE / 'latti/model').rglob('*')]
     paths += list((HERE / 'utils').rglob('*.py'))
     for path in paths:
         if not path.is_file() or '__pycache__' in path.parts or path.suffix == '.pyc':
@@ -250,7 +253,14 @@ def build_runtime(cache: Path, specification: dict) -> dict:
                 if digest(reference / 'models/buffalo_l' / name) != checksum:
                     raise ValueError(f'Face preprocessing model checksum mismatch: {name}')
             model = attempt / 'model_parameters.h5'
-            download(specification['model'], model)
+            # Isolate the HDF5 1.14 writer used for the pinned file layout.
+            writer = attempt / 'checkpoint-writer'
+            run(['uv', 'pip', 'install', '--python', python, '--target', str(writer),
+                 '--no-deps', '--only-binary', ':all:', 'h5py==3.14.0'], environment)
+            print('[submission setup] Preparing CryptoFace weights from the reference checkpoint.', flush=True)
+            run([python, '-B', str(HERE / 'convert_checkpoint.py'),
+                 str(recipe / 'submission/config.yml'), str(model)],
+                dict(environment, PYTHONPATH=str(writer)))
             sysroot = attempt / 'sysroot'
             sysroot.mkdir()
             (sysroot / 'usr').symlink_to(prefix, target_is_directory=True)
